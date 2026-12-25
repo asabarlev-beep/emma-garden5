@@ -254,20 +254,21 @@
   var GARDEN_LAT = 31.24, GARDEN_LON = 34.36;
   var RAIN_WATERS_MM = 5, RAIN_SOON_MM = 10, HEAT_C = 35, FROST_C = 3;
   var WEATHER_KEY = 'gh-weather', WEATHER_TTL = 3 * 60 * 60 * 1000;
-  var weather = null; // { at, days: { 'YYYY-MM-DD': { rain, tmax, tmin } } }
+  var weather = null; // { at, v, days: { 'YYYY-MM-DD': { rain, tmax, tmin, et0 } } }
   try { weather = JSON.parse(lsGet(WEATHER_KEY) || 'null'); } catch(e){ weather = null; }
   function weatherDay(ds){ return weather && weather.days ? weather.days[ds] : null; }
   function fetchWeather(force){
-    if (!force && weather && Date.now() - weather.at < WEATHER_TTL) return;
+    if (!force && weather && weather.v === 2 && Date.now() - weather.at < WEATHER_TTL) return;
     var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + GARDEN_LAT + '&longitude=' + GARDEN_LON +
-      '&daily=precipitation_sum,temperature_2m_max,temperature_2m_min&past_days=7&forecast_days=4&timezone=Asia%2FJerusalem';
+      '&daily=precipitation_sum,temperature_2m_max,temperature_2m_min,et0_fao_evapotranspiration&past_days=30&forecast_days=7&timezone=Asia%2FJerusalem';
     fetch(url).then(function(r){ return r.ok ? r.json() : null; }).then(function(j){
       if (!j || !j.daily || !j.daily.time) return;
       var days = {};
       j.daily.time.forEach(function(ds, i){
-        days[ds] = { rain: j.daily.precipitation_sum[i] || 0, tmax: j.daily.temperature_2m_max[i], tmin: j.daily.temperature_2m_min[i] };
+        days[ds] = { rain: j.daily.precipitation_sum[i] || 0, tmax: j.daily.temperature_2m_max[i], tmin: j.daily.temperature_2m_min[i],
+          et0: j.daily.et0_fao_evapotranspiration ? j.daily.et0_fao_evapotranspiration[i] : null };
       });
-      weather = { at: Date.now(), days: days };
+      weather = { at: Date.now(), v: 2, days: days };
       lsSet(WEATHER_KEY, JSON.stringify(weather));
       renderAll();
     }).catch(function(){});
@@ -326,6 +327,86 @@
     return notes;
   }
 
+
+  /* ---------- tree irrigation by rain: a daily water balance (mm) for the root zone ----------
+     Rain and irrigation add water, evapotranspiration (ET0 x crop factor) takes it out. 0 = just watered,
+     positive = water banked from rain, -TREE_RUN_MM = one irrigation is missing, so it is time to water.
+     All the trees share one irrigation computer, so there is one answer for all of them. */
+  var TREE_RUN_MM = 9;        // one hour, 4 drippers x 4 L/h = 16 L over a 1.5 m wide canopy (1.77 m2)
+  var TREE_BANK_MM = 30;      // the most rain the root zone can keep; the rest drains below it
+  var RAIN_MIN_MM = 2, RAIN_EFF = 0.8; // light rain evaporates; part of the rest runs off or stays on leaves
+  var RAIN_TRUST_DAYS = 2;    // forecast rain counts only up to this many days ahead
+  var TREE_KC = { summer:0.8, transition:0.7, winter:0.6 };
+  var ET0_MONTH = [2, 2.6, 3.7, 5, 6, 6.6, 6.6, 6.2, 5.3, 3.9, 2.7, 2]; // mm/day, when the forecast has none
+  function effRain(mm){ return mm >= RAIN_MIN_MM ? mm * RAIN_EFF : 0; }
+  function treeUse(d){
+    var w = weatherDay(fmt(d));
+    return (w && w.et0 != null ? w.et0 : ET0_MONTH[d.getMonth()]) * TREE_KC[season(d)];
+  }
+  function treeWaterings(){ return Array.isArray(state.treeWaterings) ? state.treeWaterings : []; }
+  function treeIrrigation(){
+    if (!weather || !weather.days || !state.plants.some(function(p){ return p.type === 'tree'; })) return null;
+    var t = today(), ts = fmt(t), marks = treeWaterings();
+    var keys = Object.keys(weather.days).sort();
+    if (keys[0] > fmt(addDays(t, -14)) || !weather.days[ts]) return null; // too little or too old data
+    var clamp = function(v){ return Math.max(-TREE_RUN_MM, Math.min(TREE_BANK_MM, v)); };
+    var rainOn = function(d){ var w = weatherDay(fmt(d)); return w ? w.rain : 0; };
+    var bal = 0, d, sum14 = 0, i;
+    for (d = parse(keys[0]); d < t; d = addDays(d, 1)){
+      bal = clamp(clamp(bal + effRain(rainOn(d)) + (marks.indexOf(fmt(d)) !== -1 ? TREE_RUN_MM : 0)) - treeUse(d));
+    }
+    for (i = 1; i <= 14; i++) sum14 += rainOn(addDays(t, -i));
+    var need = 0; for (i = 0; i < 7; i++) need += treeUse(addDays(t, i));
+    var perWeek = Math.max(1, Math.min(7, Math.round(need / TREE_RUN_MM)));
+    // walk ahead to the first day that misses a whole irrigation
+    var next = null, waitRain = false, b = bal;
+    for (i = 0; i <= 60 && !next; i++){
+      d = addDays(t, i);
+      b = clamp(b + (i <= RAIN_TRUST_DAYS ? effRain(rainOn(d)) : 0) + (marks.indexOf(fmt(d)) !== -1 ? TREE_RUN_MM : 0));
+      if (b <= -TREE_RUN_MM + 0.5){
+        var coming = 0;
+        for (var k = i + 1; k <= RAIN_TRUST_DAYS; k++) coming += effRain(rainOn(addDays(t, k)));
+        if (coming >= TREE_RUN_MM / 2) waitRain = true; else next = d;
+      }
+      b = clamp(b - treeUse(d));
+    }
+    var inDays = next ? diffDays(next, t) : 60;
+    return { rain14: sum14, weekAvg: sum14 / 2, perWeek: perWeek, inDays: inDays, next: next, waitRain: waitRain,
+      markedToday: marks.indexOf(ts) !== -1, last: marks.length ? marks[marks.length-1] : null,
+      // from about 3 runs a week the computer runs a fixed program, and only rain pauses it
+      program: perWeek >= 3 && inDays < 3, stale: Date.now() - weather.at > 24 * 60 * 60 * 1000 };
+  }
+  function treeIrrigationDue(){ var r = treeIrrigation(); return !!r && !r.program && r.inDays === 0; }
+  function mmText(n){ return (n > 0 && n < 10 ? Math.round(n * 10) / 10 : Math.round(n)) + ' מ״מ'; }
+  function treeIrrigationHtml(){
+    var r = treeIrrigation();
+    if (!r) return '';
+    var dayTxt = r.next ? 'יום ' + WORK_DAY_NAMES[r.next.getDay()] + ' ' + r.next.getDate() + '/' + (r.next.getMonth()+1) : '';
+    var head, cls = '';
+    if (r.program){ head = '💧 מחשב ההשקיה: ' + r.perWeek + ' ימים בשבוע, שעה בכל פעם'; }
+    else if (r.inDays === 0){ head = '💧 להשקות את העצים היום, שעה'; cls = ' due'; }
+    else {
+      head = (r.waitRain ? '🌧 לחכות לגשם. ' : '✋ לא להשקות עכשיו. ') + (r.next ? 'ההשקיה הבאה: ' + dayTxt : 'אין צורך בהשקיה בחודשיים הקרובים');
+      cls = ' off';
+    }
+    return '<div class="irr-card' + cls + '" id="irrCard"><span class="ts-title">השקיית עצים לפי הגשם</span>' +
+      '<div class="irr-head">' + head + '</div>' +
+      '<div class="irr-sub">ממוצע הגשם: ' + mmText(r.weekAvg) + ' בשבוע (' + mmText(r.rain14) + ' ב-14 הימים האחרונים)' +
+        (r.last ? ' · השקיה אחרונה שסומנה: ' + relDay(r.last) : '') + '</div>' +
+      (r.stale ? '<div class="irr-sub irr-warn">⚠️ נתוני הגשם לא עודכנו מאתמול. צריך חיבור לאינטרנט.</div>' : '') +
+      (r.program ? '' : '<div class="irr-actions"><button type="button" class="cal-area-btn' + (r.markedToday ? '' : ' water') + '" data-irr="' + fmt(today()) + '">' + (r.markedToday ? '↩ לא השקיתי היום' : '✓ השקיתי היום') + '</button>' +
+        '<label class="irr-other">השקיתי ביום אחר <input type="date" id="irrDate" min="' + fmt(addDays(today(), -30)) + '" max="' + fmt(today()) + '"></label></div>') +
+      '<details class="irr-how"><summary>איך זה מחושב</summary><p>כל יום מתווסף הגשם שירד ויורד מה שהעצים והקרקע מאבדים לפי מזג האוויר. כשחסרה כמות של השקיה אחת (שעה, כ-16 ליטר לעץ), הגיע הזמן להשקות. גשם של פחות מ-' + RAIN_MIN_MM + ' מ״מ ביום לא נספר, וגשם חזק נספר עד מה שהשורשים יכולים לשמור.</p>' +
+        '<p>הנתונים מתחזית לאזור ניר יצחק ולא ממד גשם בגינה. לפני שמשקים, לבדוק באצבע בעומק 10 ס״מ: אם לח, לחכות עוד יומיים.</p></details></div>';
+  }
+  function toggleTreeWatering(ds, addOnly){
+    if (!safeDate(ds) || ds > fmt(today())) return;
+    var list = treeWaterings().slice(), i = list.indexOf(ds);
+    if (i !== -1 && !addOnly) list.splice(i, 1); else if (i === -1) list.push(ds);
+    state.treeWaterings = list.sort().slice(-60);
+    saveState(); renderAll();
+    toast(i !== -1 && !addOnly ? 'הסימון בוטל' : 'נרשמה השקיית עצים');
+  }
 
   /* ---------- tree journal: bloom, fruit set, harvest, problems and photos over the years ---------- */
   var J_KINDS = [
@@ -732,7 +813,7 @@
   function careDue(p, kind){ return kind==='water' ? waterDue(p) : kind==='iron' ? ironDue(p) : fertDue(p); }
 
   /* ---------- state ---------- */
-  var APP_VERSION = '24';
+  var APP_VERSION = '25';
   var STATE_KEY = 'gardenHome_state_v1';
   var state = null;
   try { state = JSON.parse(localStorage.getItem(STATE_KEY) || 'null'); } catch(e){ state = null; }
@@ -774,6 +855,7 @@
         });
       } else if (p.journal != null) delete p.journal;
     });
+    if (st.treeWaterings != null) st.treeWaterings = (Array.isArray(st.treeWaterings) ? st.treeWaterings : []).filter(safeDate).sort().slice(-60);
     if (!Array.isArray(st.log)) st.log = [];
     st.log = st.log.filter(function(ev){ return ev && safeDate(ev.date); });
     return st;
@@ -1353,11 +1435,12 @@
     var tc = { fert: treeIds(day.fert).length, iron: treeIds(day.iron).length, prune: treeIds(day.prune).length };
     var items = [];
     if (waterAreas) items.push('<span class="ts-item water"><b>💧 ' + waterAreas + '</b> ' + (waterAreas === 1 ? 'אזור' : 'אזורים') + ' להשקות</span>');
+    if (treeIrrigationDue()) items.push('<span class="ts-item water"><b>💧</b> להשקות עצים</span>');
     if (fertAreas || tc.fert) items.push('<span class="ts-item fert"><b>🌱 ' + (fertAreas + tc.fert) + '</b> לדשן' + (fertAreas && tc.fert ? ' (' + fertAreas + (fertAreas === 1 ? ' אזור, ' : ' אזורים, ') + tc.fert + (tc.fert === 1 ? ' עץ)' : ' עצים)') : tc.fert ? ' (עצים)' : ' (אזורים)') + '</span>');
     if (tc.iron) items.push('<span class="ts-item iron"><b>🔩 ' + tc.iron + '</b> ' + (tc.iron === 1 ? 'עץ' : 'עצים') + ' לברזל</span>');
     if (tc.prune) items.push('<span class="ts-item prune"><b>✂️ ' + tc.prune + '</b> ' + (tc.prune === 1 ? 'עץ' : 'עצים') + ' לגזום</span>');
     var notes = weatherNotes().map(function(n){ return '<div class="wx-note ' + n.cls + '">' + escapeHtml(n.text) + '</div>'; }).join('');
-    var extra = (notes ? '<div class="wx-notes">' + notes + '</div>' : '') + seasonCardHtml() + backupReminderHtml();
+    var extra = (notes ? '<div class="wx-notes">' + notes + '</div>' : '') + treeIrrigationHtml() + seasonCardHtml() + backupReminderHtml();
     if (!items.length) return '<div class="today-strip calm"><span class="ts-title">היום</span><span class="ts-none">✓ אין משימות. הגינה מטופלת.</span></div>' + extra;
     return '<button type="button" class="today-strip" id="todayStrip"><span class="ts-title">מה עושים היום</span><span class="ts-items">' + items.join('') + '</span><span class="ts-go">לרשימה המלאה ‹</span></button>' + extra;
   }
@@ -2595,7 +2678,7 @@
         });
       }));
     }).catch(function(){}).then(function(){
-      var payload = { app:'גינת הבית', exportedAt:new Date().toISOString(), plants:state.plants, locations:state.locations, log:state.log, photos:photos };
+      var payload = { app:'גינת הבית', exportedAt:new Date().toISOString(), plants:state.plants, locations:state.locations, log:state.log, treeWaterings:treeWaterings(), photos:photos };
       downloadFile('גינת-הבית-גיבוי-' + fmt(today()) + '.json', new Blob([JSON.stringify(payload)], { type:'application/json' }));
       lsSet(BACKUP_KEY, fmt(today()));
       renderToday();
@@ -2624,6 +2707,7 @@
       if (e.target.id === 'restoreConfirm'){
         sanitizeState(data);
         state.plants = data.plants;
+        if (Array.isArray(data.treeWaterings)) state.treeWaterings = data.treeWaterings.filter(safeDate).sort().slice(-60);
         state.locations = data.locations.length ? data.locations : [{ id:'loc-home', name:'בית', lightLevel:'indoor' }];
         if (!state.locations.some(function(l){ return l.id===TREES_LOC; })) state.locations.unshift({ id:TREES_LOC, name:'עצי פרי', lightLevel:'full', kind:'trees' });
         state.plants.forEach(function(p){
@@ -2803,6 +2887,8 @@
     if (e.target.id === 'manageLocBtn'){ openLocationsSheet(); return; }
     if (e.target.closest('#seasonBtn')){ openSeasonSheet(); return; }
     if (e.target.closest('#seasonJournalBtn')){ seasonYear = null; openSeasonJournal(); return; }
+    var irr = e.target.closest('[data-irr]');
+    if (irr){ toggleTreeWatering(irr.dataset.irr); return; }
     if (e.target.closest('#backupNudge')){ exportBackup(); return; }
     if (e.target.closest('#todayStrip')){ state.calendarOffset = 0; renderCalendar(); openCalendarDay(fmt(today())); return; }
     var wkDay = e.target.closest('[data-week-day]');
@@ -3012,6 +3098,7 @@
       else closePlantPopup();
     }
   }
+  document.addEventListener('change', function(e){ if (e.target.id === 'irrDate' && e.target.value) toggleTreeWatering(e.target.value, true); });
   fetchWeather();
   setInterval(function(){ fetchWeather(); }, 30 * 60 * 1000);
   document.addEventListener('visibilitychange', function(){ if (!document.hidden){ fetchWeather(); renderAll(); } });
